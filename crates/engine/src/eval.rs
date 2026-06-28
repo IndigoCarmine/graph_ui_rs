@@ -5,6 +5,13 @@
 //! evaluator walks *backwards* along the wires, computing only what is needed.
 //! It caches per-output results within a single evaluation and guards against
 //! cycles so a feedback loop in the graph cannot hang the UI.
+//!
+//! Extensible kinds:
+//! - `Group` nodes recurse into their inner graph. The group's external inputs
+//!   are evaluated in the outer graph and injected via [`EvalCtx::group_inputs`]
+//!   so that `GroupInput(i)` markers inside the group resolve to them; the
+//!   group's output `j` is the value feeding the inner `GroupOutput(j)` marker.
+//! - `Custom` nodes delegate to [`crate::custom::CustomNode::run`] (Python).
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,24 +20,30 @@ use egui_snarl::{InPinId, NodeId, OutPinId, Snarl};
 use crate::node::Node;
 use crate::value::Value;
 
+/// Per-evaluation context. Carries the values injected for `GroupInput(i)`
+/// markers while evaluating inside a group (empty at the top level).
+#[derive(Clone, Copy, Default)]
+struct EvalCtx<'a> {
+    group_inputs: &'a [Value],
+}
+
 /// Evaluate the value produced at a specific output `pin`.
 ///
 /// Walks the graph backwards from `pin`, pulling each upstream input. Caches
 /// intermediate results and detects cycles (a node currently being evaluated
 /// that is reached again yields a safe default instead of recursing forever).
 pub fn evaluate(snarl: &Snarl<Node>, pin: OutPinId) -> Value {
-    // Recursion stack for cycle detection + a per-evaluation memo cache.
-    // `OutPinId` derives `Hash`/`Eq`, so both can be keyed on it directly.
     let mut visiting: HashSet<OutPinId> = HashSet::new();
     let mut cache: HashMap<OutPinId, Value> = HashMap::new();
-    evaluate_pin(snarl, pin, &mut visiting, &mut cache)
+    evaluate_pin(snarl, pin, EvalCtx::default(), &mut visiting, &mut cache)
 }
 
-/// Internal worker for [`evaluate`] that threads the cycle-guard recursion
-/// stack (`visiting`) and a memo `cache` through the backward walk.
+/// Internal worker threading the cycle-guard recursion stack (`visiting`), a
+/// memo `cache`, and the group-input `ctx` through the backward walk.
 fn evaluate_pin(
     snarl: &Snarl<Node>,
     pin: OutPinId,
+    ctx: EvalCtx<'_>,
     visiting: &mut HashSet<OutPinId>,
     cache: &mut HashMap<OutPinId, Value>,
 ) -> Value {
@@ -38,85 +51,79 @@ fn evaluate_pin(
         return cached.clone();
     }
 
-    // CYCLE GUARD: if this output pin is already on the recursion stack we have
-    // looped back to it through the wiring; break the loop with a safe default
-    // rather than recursing forever.
+    // CYCLE GUARD: looping back to a pin already on the recursion stack breaks
+    // the loop with a safe default rather than recursing forever.
     if !visiting.insert(pin) {
         return Value::Scalar(0.0);
     }
 
-    let node = match snarl.get_node(pin.node) {
-        Some(node) => node,
-        // Dangling pin (node removed): treat as a safe default.
-        None => {
-            visiting.remove(&pin);
-            return Value::Scalar(0.0);
-        }
-    };
-
-    let value = match node {
-        Node::Constant(c) => Value::Scalar(*c),
-        Node::Add => {
-            let a = input_value(snarl, pin.node, 0, visiting, cache)
-                .as_scalar()
-                .unwrap_or(0.0);
-            let b = input_value(snarl, pin.node, 1, visiting, cache)
-                .as_scalar()
-                .unwrap_or(0.0);
-            Value::Scalar(a + b)
-        }
-        Node::Multiply => {
-            let a = input_value(snarl, pin.node, 0, visiting, cache)
-                .as_scalar()
-                .unwrap_or(1.0);
-            let b = input_value(snarl, pin.node, 1, visiting, cache)
-                .as_scalar()
-                .unwrap_or(1.0);
-            Value::Scalar(a * b)
-        }
-        Node::Sin => {
-            let a = input_value(snarl, pin.node, 0, visiting, cache)
-                .as_scalar()
-                .unwrap_or(0.0);
-            Value::Scalar(a.sin())
-        }
-        Node::MakeVec3 => {
-            let x = input_value(snarl, pin.node, 0, visiting, cache)
-                .as_scalar()
-                .unwrap_or(0.0);
-            let y = input_value(snarl, pin.node, 1, visiting, cache)
-                .as_scalar()
-                .unwrap_or(0.0);
-            let z = input_value(snarl, pin.node, 2, visiting, cache)
-                .as_scalar()
-                .unwrap_or(0.0);
-            Value::Vec3([x, y, z])
-        }
-        Node::Array { count, offset } => {
-            let count = *count;
-            let offset = *offset;
-            let base = input_value(snarl, pin.node, 0, visiting, cache);
-            let mut items = Vec::with_capacity(count);
-            for i in 0..count {
-                let step = i as f64;
-                if let Some(p) = base.as_vec3() {
-                    items.push(Value::Vec3([
-                        p[0] + step * offset[0],
-                        p[1] + step * offset[1],
-                        p[2] + step * offset[2],
-                    ]));
-                } else {
-                    // FALLBACK: the base value has no positional interpretation
-                    // (e.g. a `List`), so the offset can't be applied — clone
-                    // the base for each replica instead.
-                    items.push(base.clone());
-                }
+    let value = match snarl.get_node(pin.node) {
+        None => Value::Scalar(0.0), // dangling pin (node removed)
+        Some(node) => match node {
+            Node::Constant(c) => Value::Scalar(*c),
+            Node::Add => {
+                let a = input_scalar(snarl, pin.node, 0, 0.0, ctx, visiting, cache);
+                let b = input_scalar(snarl, pin.node, 1, 0.0, ctx, visiting, cache);
+                Value::Scalar(a + b)
             }
-            Value::List(items)
-        }
-        // The sink defensively forwards whatever feeds its single input. It has
-        // no real output pin, but evaluating it should still be well-defined.
-        Node::Output => input_value(snarl, pin.node, 0, visiting, cache),
+            Node::Multiply => {
+                let a = input_scalar(snarl, pin.node, 0, 1.0, ctx, visiting, cache);
+                let b = input_scalar(snarl, pin.node, 1, 1.0, ctx, visiting, cache);
+                Value::Scalar(a * b)
+            }
+            Node::Sin => {
+                let a = input_scalar(snarl, pin.node, 0, 0.0, ctx, visiting, cache);
+                Value::Scalar(a.sin())
+            }
+            Node::MakeVec3 => {
+                let x = input_scalar(snarl, pin.node, 0, 0.0, ctx, visiting, cache);
+                let y = input_scalar(snarl, pin.node, 1, 0.0, ctx, visiting, cache);
+                let z = input_scalar(snarl, pin.node, 2, 0.0, ctx, visiting, cache);
+                Value::Vec3([x, y, z])
+            }
+            Node::Array { count, offset } => {
+                let (count, offset) = (*count, *offset);
+                let base = input_value(snarl, pin.node, 0, ctx, visiting, cache);
+                let mut items = Vec::with_capacity(count);
+                for i in 0..count {
+                    let step = i as f64;
+                    if let Some(p) = base.as_vec3() {
+                        items.push(Value::Vec3([
+                            p[0] + step * offset[0],
+                            p[1] + step * offset[1],
+                            p[2] + step * offset[2],
+                        ]));
+                    } else {
+                        // No positional interpretation (e.g. a List): clone.
+                        items.push(base.clone());
+                    }
+                }
+                Value::List(items)
+            }
+            // Sinks defensively forward their single input.
+            Node::Output | Node::GroupOutput(_) => {
+                input_value(snarl, pin.node, 0, ctx, visiting, cache)
+            }
+            // A group's i-th injected external input.
+            Node::GroupInput(i) => ctx.group_inputs.get(*i).cloned().unwrap_or(Value::Scalar(0.0)),
+            // Recurse into the group's inner graph.
+            Node::Group(g) => {
+                eval_group_output(snarl, pin.node, g, pin.output, ctx, visiting, cache)
+            }
+            // Run the embedded Python and cache every output pin at once.
+            Node::Custom(c) => {
+                let inputs: Vec<Value> = (0..c.num_inputs())
+                    .map(|i| input_value(snarl, pin.node, i, ctx, visiting, cache))
+                    .collect();
+                let outs = c
+                    .run(&inputs)
+                    .unwrap_or_else(|_| vec![Value::Scalar(0.0); c.num_outputs()]);
+                for (k, v) in outs.iter().enumerate() {
+                    cache.insert(OutPinId { node: pin.node, output: k }, v.clone());
+                }
+                outs.get(pin.output).cloned().unwrap_or(Value::Scalar(0.0))
+            }
+        },
     };
 
     visiting.remove(&pin);
@@ -124,25 +131,80 @@ fn evaluate_pin(
     value
 }
 
-/// Resolve the value feeding input `idx` of `node` during a walk: follow the
-/// first connected wire (if any) back to its source output, otherwise fall back
-/// to the node's [`Node::default_input`].
+/// Evaluate group output `out_idx`: compute the group's external inputs in the
+/// outer graph, then evaluate the inner `GroupOutput(out_idx)` marker's source
+/// with those inputs injected (a fresh inner cycle-guard / cache).
+fn eval_group_output(
+    outer: &Snarl<Node>,
+    group_node: NodeId,
+    group: &crate::group::GroupNode,
+    out_idx: usize,
+    outer_ctx: EvalCtx<'_>,
+    outer_visiting: &mut HashSet<OutPinId>,
+    outer_cache: &mut HashMap<OutPinId, Value>,
+) -> Value {
+    // External inputs, evaluated in the OUTER graph.
+    let ext: Vec<Value> = (0..group.num_inputs())
+        .map(|i| input_value(outer, group_node, i, outer_ctx, outer_visiting, outer_cache))
+        .collect();
+
+    // Find the GroupOutput(out_idx) marker inside the group.
+    let target = group.inner.node_ids().find_map(|(id, node)| {
+        matches!(node, Node::GroupOutput(j) if *j == out_idx).then_some(id)
+    });
+
+    match target {
+        Some(go_id) => {
+            let inner_ctx = EvalCtx { group_inputs: &ext };
+            let mut inner_visiting: HashSet<OutPinId> = HashSet::new();
+            let mut inner_cache: HashMap<OutPinId, Value> = HashMap::new();
+            input_value(
+                &group.inner,
+                go_id,
+                0,
+                inner_ctx,
+                &mut inner_visiting,
+                &mut inner_cache,
+            )
+        }
+        None => Value::Scalar(0.0),
+    }
+}
+
+/// Resolve the value feeding input `idx` of `node`: follow the first connected
+/// wire back to its source output, otherwise fall back to `default_input`.
 fn input_value(
     snarl: &Snarl<Node>,
     node: NodeId,
     idx: usize,
+    ctx: EvalCtx<'_>,
     visiting: &mut HashSet<OutPinId>,
     cache: &mut HashMap<OutPinId, Value>,
 ) -> Value {
     let in_pin = snarl.in_pin(InPinId { node, input: idx });
     if let Some(&source) = in_pin.remotes.first() {
-        evaluate_pin(snarl, source, visiting, cache)
+        evaluate_pin(snarl, source, ctx, visiting, cache)
     } else {
         match snarl.get_node(node) {
             Some(n) => n.default_input(idx),
             None => Value::Scalar(0.0),
         }
     }
+}
+
+/// Like [`input_value`] but coerced to a scalar with a per-op fallback.
+fn input_scalar(
+    snarl: &Snarl<Node>,
+    node: NodeId,
+    idx: usize,
+    fallback: f64,
+    ctx: EvalCtx<'_>,
+    visiting: &mut HashSet<OutPinId>,
+    cache: &mut HashMap<OutPinId, Value>,
+) -> f64 {
+    input_value(snarl, node, idx, ctx, visiting, cache)
+        .as_scalar()
+        .unwrap_or(fallback)
 }
 
 /// Convenience wrapper used by the GUI preview: evaluate whatever feeds input
@@ -249,13 +311,12 @@ mod tests {
 
     #[test]
     fn cycle_does_not_hang() {
-        // Wire an Add node's output back into one of its own inputs (via a
-        // second Add) to form a feedback loop; evaluation must terminate.
+        // Wire two Add nodes' outputs into each other to form a feedback loop;
+        // evaluation must terminate.
         let mut snarl = Snarl::<Node>::new();
         let add1 = snarl.insert_node(Default::default(), Node::Add);
         let add2 = snarl.insert_node(Default::default(), Node::Add);
 
-        // add1.in0 <- add2.out ; add2.in0 <- add1.out  (a cycle)
         snarl.connect(
             OutPinId { node: add2, output: 0 },
             InPinId { node: add1, input: 0 },
@@ -266,7 +327,6 @@ mod tests {
         );
 
         let out = evaluate(&snarl, OutPinId { node: add1, output: 0 });
-        // Must be a finite scalar (cycle guard returns 0.0 at the loop point).
         match out {
             Value::Scalar(s) => assert!(s.is_finite()),
             other => panic!("expected a finite scalar, got {other:?}"),
@@ -275,13 +335,52 @@ mod tests {
 
     #[test]
     fn evaluate_input_uses_default_when_unwired() {
-        let snarl_with_default = {
-            let mut snarl = Snarl::<Node>::new();
-            let mul = snarl.insert_node(Default::default(), Node::Multiply);
-            (snarl, mul)
-        };
-        let (snarl, mul) = snarl_with_default;
+        let mut snarl = Snarl::<Node>::new();
+        let mul = snarl.insert_node(Default::default(), Node::Multiply);
         // Multiply's unwired default is the multiplicative identity 1.0.
         assert_eq!(evaluate_input(&snarl, mul, 0), Value::Scalar(1.0));
+    }
+
+    #[test]
+    fn group_passes_input_through_to_output() {
+        use crate::group::GroupNode;
+
+        // Build a group whose inner graph adds 10 to its single input:
+        //   GroupInput(0) --\
+        //                    Add --> GroupOutput(0)
+        //   Constant(10) ---/
+        let mut g = GroupNode::new_default(); // 1 in, 1 out, passthrough
+        // Replace the passthrough with: input + 10.
+        let gin = g
+            .inner
+            .node_ids()
+            .find_map(|(id, n)| matches!(n, Node::GroupInput(0)).then_some(id))
+            .unwrap();
+        let gout = g
+            .inner
+            .node_ids()
+            .find_map(|(id, n)| matches!(n, Node::GroupOutput(0)).then_some(id))
+            .unwrap();
+        g.inner.drop_inputs(InPinId { node: gout, input: 0 });
+        let ten = g.inner.insert_node(Default::default(), Node::Constant(10.0));
+        let add = g.inner.insert_node(Default::default(), Node::Add);
+        g.inner
+            .connect(OutPinId { node: gin, output: 0 }, InPinId { node: add, input: 0 });
+        g.inner
+            .connect(OutPinId { node: ten, output: 0 }, InPinId { node: add, input: 1 });
+        g.inner
+            .connect(OutPinId { node: add, output: 0 }, InPinId { node: gout, input: 0 });
+
+        // Outer graph: Constant(5) -> Group -> read output 0. Expect 15.
+        let mut snarl = Snarl::<Node>::new();
+        let five = snarl.insert_node(Default::default(), Node::Constant(5.0));
+        let grp = snarl.insert_node(Default::default(), Node::Group(g));
+        snarl.connect(
+            OutPinId { node: five, output: 0 },
+            InPinId { node: grp, input: 0 },
+        );
+
+        let out = evaluate(&snarl, OutPinId { node: grp, output: 0 });
+        assert_eq!(out, Value::Scalar(15.0));
     }
 }

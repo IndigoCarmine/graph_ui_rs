@@ -1,19 +1,22 @@
 //! Node definitions.
 //!
 //! The `Node` enum is the data each graph node holds. Numeric/math nodes get
-//! the pipeline working today; `Array` is the showcase node (Blender "Array
-//! modifier" style) that replicates its input, and is deliberately generic so
-//! it will later replicate molecules/geometry too.
+//! the pipeline working; `Array` is the showcase node (Blender "Array modifier"
+//! style); `Group` wraps an inner graph (a function with I/O); `Custom` embeds
+//! Python. The heavier kinds keep their data in their own modules
+//! ([`crate::group`], [`crate::custom`]).
 
 use serde::{Deserialize, Serialize};
 
+use crate::custom::CustomNode;
+use crate::group::GroupNode;
 use crate::value::Value;
 
 /// A node in the graph.
 ///
-/// CONTRACT (locked for both tracks): the GUI builds widgets and pins from
-/// `inputs`/`outputs`/`title`, and the evaluator computes results per variant.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// `PartialEq` is intentionally NOT derived: `Group` embeds an inner
+/// `Snarl<Node>` which is not `PartialEq`. Nothing compares nodes by value.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Node {
     /// Constant scalar source. Holds its editable value. (in 0, out 1)
     Constant(f64),
@@ -30,19 +33,36 @@ pub enum Node {
     Array { count: usize, offset: [f64; 3] },
     /// Sink that triggers evaluation and displays the incoming value. (in 1, out 0)
     Output,
+
+    // --- extensible node kinds ---
+    /// Function/Group node: an inner graph exposed with N inputs / M outputs.
+    Group(GroupNode),
+    /// A node whose behaviour is a user Python snippet.
+    Custom(CustomNode),
+
+    /// Marker used ONLY inside a group's inner graph: yields the group's i-th
+    /// external input. (in 0, out 1). Not offered in the top-level palette.
+    GroupInput(usize),
+    /// Marker used ONLY inside a group's inner graph: its input becomes the
+    /// group's j-th external output. (in 1, out 0).
+    GroupOutput(usize),
 }
 
 impl Node {
     /// Title shown in the node header.
-    pub fn title(&self) -> &'static str {
+    pub fn title(&self) -> String {
         match self {
-            Node::Constant(_) => "Constant",
-            Node::Add => "Add",
-            Node::Multiply => "Multiply",
-            Node::Sin => "Sin",
-            Node::MakeVec3 => "Vec3",
-            Node::Array { .. } => "Array",
-            Node::Output => "Output",
+            Node::Constant(_) => "Constant".to_owned(),
+            Node::Add => "Add".to_owned(),
+            Node::Multiply => "Multiply".to_owned(),
+            Node::Sin => "Sin".to_owned(),
+            Node::MakeVec3 => "Vec3".to_owned(),
+            Node::Array { .. } => "Array".to_owned(),
+            Node::Output => "Output".to_owned(),
+            Node::Group(g) => g.title(),
+            Node::Custom(c) => c.title(),
+            Node::GroupInput(i) => format!("Group Input {i}"),
+            Node::GroupOutput(j) => format!("Group Output {j}"),
         }
     }
 
@@ -56,6 +76,10 @@ impl Node {
             Node::MakeVec3 => 3,
             Node::Array { .. } => 1,
             Node::Output => 1,
+            Node::Group(g) => g.num_inputs(),
+            Node::Custom(c) => c.num_inputs(),
+            Node::GroupInput(_) => 0,
+            Node::GroupOutput(_) => 1,
         }
     }
 
@@ -63,14 +87,15 @@ impl Node {
     pub fn outputs(&self) -> usize {
         match self {
             Node::Output => 0,
+            Node::Group(g) => g.num_outputs(),
+            Node::Custom(c) => c.num_outputs(),
+            Node::GroupInput(_) => 1,
+            Node::GroupOutput(_) => 0,
             _ => 1,
         }
     }
 
-    /// Default value to use for input pin `idx` when it has no wire connected.
-    ///
-    /// The GUI edits these defaults in place (e.g. `DragValue`s on unconnected
-    /// pins); the evaluator falls back to them.
+    /// Default value for input pin `idx` when nothing is wired to it.
     pub fn default_input(&self, _idx: usize) -> Value {
         match self {
             // Additive identity so an unconnected addend doesn't shift the sum.
@@ -81,8 +106,10 @@ impl Node {
             Node::MakeVec3 => Value::Scalar(0.0),
             Node::Array { .. } => Value::Scalar(0.0),
             Node::Output => Value::Scalar(0.0),
-            // `Constant` has no inputs; unreachable in practice.
-            Node::Constant(_) => Value::Scalar(0.0),
+            Node::Group(_) | Node::Custom(_) => Value::Scalar(0.0),
+            Node::GroupOutput(_) => Value::Scalar(0.0),
+            // `Constant` / `GroupInput` have no inputs; unreachable in practice.
+            Node::Constant(_) | Node::GroupInput(_) => Value::Scalar(0.0),
         }
     }
 }

@@ -1,0 +1,6 @@
+# Pin the Python interpreter pyo3 builds against (the Custom/Python node).
+# This uv-managed standalone CPython has full headers/sysconfig; at runtime the
+# binary loads the ABI-compatible system libpython3.12.so (no rpath needed).
+# Verified: pyo3 0.29 builds and embeds Python with this setting.
+[env]
+PYO3_PYTHON = "/home/claude/.local/share/uv/python/cpython-3.12.13-linux-x86_64-gnu/bin/python3"

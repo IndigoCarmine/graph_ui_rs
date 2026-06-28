@@ -2,6 +2,8 @@
 //! stack (eframe with the wgpu renderer + egui-snarl). Track B (GUI).
 
 mod app;
+mod custom_ui;
+mod group_ui;
 
 fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {

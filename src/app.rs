@@ -10,7 +10,7 @@ use egui_snarl::{
     ui::{PinInfo, SnarlStyle, SnarlViewer, SnarlWidget},
     InPin, InPinId, NodeId, OutPin, OutPinId, Snarl,
 };
-use graph_engine::{Node, Value};
+use graph_engine::{CustomNode, GroupNode, Node, Value};
 
 /// Pin / wire colour encoding the value type that flows through it.
 fn pin_color(value: &Value) -> Color32 {
@@ -25,18 +25,17 @@ fn pin_color(value: &Value) -> Color32 {
 /// pin colour without forcing a full graph evaluation every frame.
 fn output_kind_value(node: &Node) -> Value {
     match node {
-        Node::Constant(_) | Node::Add | Node::Multiply | Node::Sin | Node::Output => {
-            Value::Scalar(0.0)
-        }
         Node::MakeVec3 => Value::Vec3([0.0; 3]),
         Node::Array { .. } => Value::List(Vec::new()),
+        // Scalars + dynamically-typed kinds (Group/Custom/markers) colour as scalar.
+        _ => Value::Scalar(0.0),
     }
 }
 
 /// All node variants offered in the "Add" menus, with a freshly-defaulted
 /// instance to insert.
-fn palette() -> [(&'static str, Node); 7] {
-    [
+fn palette() -> Vec<(&'static str, Node)> {
+    vec![
         ("Constant", Node::Constant(1.0)),
         ("Add", Node::Add),
         ("Multiply", Node::Multiply),
@@ -50,12 +49,19 @@ fn palette() -> [(&'static str, Node); 7] {
             },
         ),
         ("Output", Node::Output),
+        ("Group (function)", Node::Group(GroupNode::new_default())),
+        ("Python", Node::Custom(CustomNode::new_default())),
     ]
 }
 
 /// The `egui-snarl` viewer: turns `graph_engine::Node`s into pins / widgets and
 /// handles wiring + context menus.
-pub struct NodeViewer;
+#[derive(Default)]
+pub struct NodeViewer {
+    /// Set by a group node's body UI to request "diving into" that group; the
+    /// `App` consumes it after drawing and pushes it onto the navigation stack.
+    enter_request: Option<NodeId>,
+}
 
 impl SnarlViewer<Node> for NodeViewer {
     fn title(&mut self, node: &Node) -> String {
@@ -78,13 +84,22 @@ impl SnarlViewer<Node> for NodeViewer {
     ) -> impl egui_snarl::ui::SnarlPin + 'static {
         let node_id = pin.id.node;
         let idx = pin.id.input;
-        // The default the engine would fall back to on an unconnected pin: used
-        // for the colour and (when unconnected) a small inline preview label.
-        let default = snarl[node_id].default_input(idx);
-        if pin.remotes.is_empty() {
-            ui.label(default.pretty());
+        // Group/Custom inputs are named pins; built-ins show their unconnected
+        // default value inline.
+        let (label, color) = match snarl.get_node(node_id) {
+            Some(Node::Group(g)) => (Some(g.input_name(idx).to_owned()), pin_color(&Value::Scalar(0.0))),
+            Some(Node::Custom(c)) => (Some(c.input_name(idx).to_owned()), pin_color(&Value::Scalar(0.0))),
+            Some(n) => {
+                let default = n.default_input(idx);
+                let label = pin.remotes.is_empty().then(|| default.pretty());
+                (label, pin_color(&default))
+            }
+            None => (None, Color32::GRAY),
+        };
+        if let Some(label) = label {
+            ui.label(label);
         }
-        PinInfo::circle().with_fill(pin_color(&default))
+        PinInfo::circle().with_fill(color)
     }
 
     fn show_output(
@@ -94,19 +109,37 @@ impl SnarlViewer<Node> for NodeViewer {
         snarl: &mut Snarl<Node>,
     ) -> impl egui_snarl::ui::SnarlPin + 'static {
         let node_id = pin.id.node;
-        // Constant exposes its editable scalar right on the output side.
-        if let Some(Node::Constant(value)) = snarl.get_node_mut(node_id) {
-            ui.add(egui::DragValue::new(value).speed(0.1));
-        } else {
-            let title = snarl[node_id].title();
-            ui.label(title);
+        let out_idx = pin.id.output;
+        // Decide the label without holding a borrow across the mutable Constant edit.
+        let label: Option<String> = match snarl.get_node(node_id) {
+            Some(Node::Group(g)) => Some(g.output_name(out_idx).to_owned()),
+            Some(Node::Custom(c)) => Some(c.output_name(out_idx).to_owned()),
+            Some(Node::Constant(_)) => None, // editable DragValue below
+            Some(n) => Some(n.title()),
+            None => None,
+        };
+        match label {
+            None => {
+                if let Some(Node::Constant(value)) = snarl.get_node_mut(node_id) {
+                    ui.add(egui::DragValue::new(value).speed(0.1));
+                }
+            }
+            Some(label) => {
+                ui.label(label);
+            }
         }
-        let color = pin_color(&output_kind_value(&snarl[node_id]));
+        let color = match snarl.get_node(node_id) {
+            Some(n) => pin_color(&output_kind_value(n)),
+            None => Color32::GRAY,
+        };
         PinInfo::circle().with_fill(color)
     }
 
     fn has_body(&mut self, node: &Node) -> bool {
-        matches!(node, Node::Array { .. })
+        matches!(
+            node,
+            Node::Array { .. } | Node::Group(_) | Node::Custom(_)
+        )
     }
 
     fn show_body(
@@ -117,17 +150,38 @@ impl SnarlViewer<Node> for NodeViewer {
         ui: &mut egui::Ui,
         snarl: &mut Snarl<Node>,
     ) {
-        if let Some(Node::Array { count, offset }) = snarl.get_node_mut(node) {
-            ui.horizontal(|ui| {
-                ui.label("count");
-                ui.add(egui::DragValue::new(count).range(0..=1024));
-            });
-            ui.horizontal(|ui| {
-                ui.label("offset");
-                for c in offset.iter_mut() {
-                    ui.add(egui::DragValue::new(c).speed(0.1));
+        // Determine the kind first so we don't hold a borrow across the hooks.
+        enum Kind {
+            Array,
+            Group,
+            Custom,
+            Other,
+        }
+        let kind = match snarl.get_node(node) {
+            Some(Node::Array { .. }) => Kind::Array,
+            Some(Node::Group(_)) => Kind::Group,
+            Some(Node::Custom(_)) => Kind::Custom,
+            _ => Kind::Other,
+        };
+        match kind {
+            Kind::Array => {
+                if let Some(Node::Array { count, offset }) = snarl.get_node_mut(node) {
+                    ui.horizontal(|ui| {
+                        ui.label("count");
+                        ui.add(egui::DragValue::new(count).range(0..=1024));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("offset");
+                        for c in offset.iter_mut() {
+                            ui.add(egui::DragValue::new(c).speed(0.1));
+                        }
+                    });
                 }
-            });
+            }
+            // Per-kind body UIs live in their own modules (Track C / Track D).
+            Kind::Group => crate::group_ui::body(node, snarl, ui, &mut self.enter_request),
+            Kind::Custom => crate::custom_ui::body(node, snarl, ui),
+            Kind::Other => {}
         }
     }
 
@@ -178,6 +232,9 @@ pub struct App {
     style: SnarlStyle,
     /// Running offset so toolbar-spawned nodes don't stack on one spot.
     spawn_offset: f32,
+    /// Navigation path of group node ids the user has "dived into"; empty means
+    /// editing the root graph. Resolved each frame by [`descend`].
+    nav: Vec<NodeId>,
 }
 
 impl App {
@@ -208,17 +265,35 @@ impl App {
 
         Self {
             snarl,
-            viewer: NodeViewer,
+            viewer: NodeViewer::default(),
             style: SnarlStyle::new(),
             spawn_offset: 0.0,
+            nav: Vec::new(),
         }
     }
 
-    /// Insert a node from the toolbar at a spread-out position near the origin.
+    /// Insert a node from the toolbar into the currently-navigated graph.
     fn spawn(&mut self, node: Node) {
         let p = egui::pos2(120.0 + self.spawn_offset, 80.0 + self.spawn_offset);
-        self.snarl.insert_node(p, node);
+        let nav = self.nav.clone();
+        descend(&mut self.snarl, &nav).insert_node(p, node);
         self.spawn_offset = (self.spawn_offset + 28.0) % 280.0;
+    }
+
+    /// Breadcrumb labels for the navigation path ("Root" then each group name).
+    fn breadcrumb_labels(&self) -> Vec<String> {
+        let mut labels = vec!["Root".to_owned()];
+        let mut cur = &self.snarl;
+        for id in &self.nav {
+            match cur.get_node(*id) {
+                Some(Node::Group(g)) => {
+                    labels.push(g.name.clone());
+                    cur = &g.inner;
+                }
+                _ => break,
+            }
+        }
+        labels
     }
 
     /// Bottom preview: evaluate every `Output` node and render its result,
@@ -301,6 +376,31 @@ impl eframe::App for App {
             });
         });
 
+        // Breadcrumb: shows the group nesting; click a crumb to pop back up.
+        let labels = self.breadcrumb_labels();
+        let mut nav_to: Option<usize> = None;
+        egui::Panel::top("breadcrumb").show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (k, label) in labels.iter().enumerate() {
+                    if k > 0 {
+                        ui.label("›");
+                    }
+                    let is_current = k + 1 == labels.len();
+                    if ui.selectable_label(is_current, label).clicked() {
+                        nav_to = Some(k);
+                    }
+                }
+                if labels.len() > 1 {
+                    ui.separator();
+                    ui.weak("editing inside a group");
+                }
+            });
+        });
+        if let Some(k) = nav_to {
+            self.nav.truncate(k);
+        }
+
+        // Preview always evaluates the ROOT graph's Output nodes.
         egui::Panel::bottom("preview")
             .resizable(true)
             .default_size(200.0)
@@ -310,11 +410,36 @@ impl eframe::App for App {
                 });
             });
 
-        // Remaining central area: the node editor itself.
+        // Central area: the currently-navigated (possibly nested) graph.
+        let nav = self.nav.clone();
+        let snarl = descend(&mut self.snarl, &nav);
         SnarlWidget::new()
             .id_salt("graph-ui-snarl")
             .style(self.style)
-            .show(&mut self.snarl, &mut self.viewer, ui);
+            .show(snarl, &mut self.viewer, ui);
+
+        // A group body UI may have requested diving into a group this frame.
+        if let Some(id) = self.viewer.enter_request.take() {
+            self.nav.push(id);
+        }
+    }
+}
+
+/// Walk `path` (a chain of group node ids) from `root` down to the innermost
+/// group's inner graph. A stale id (missing node or not a group) stops the walk
+/// and returns the deepest graph reached so far.
+fn descend<'a>(root: &'a mut Snarl<Node>, path: &[NodeId]) -> &'a mut Snarl<Node> {
+    let Some((first, rest)) = path.split_first() else {
+        return root;
+    };
+    // Validate with a short immutable borrow so the early-return below does not
+    // hold a borrow across `return root` (which the borrow checker rejects).
+    if !matches!(root.get_node(*first), Some(Node::Group(_))) {
+        return root;
+    }
+    match root.get_node_mut(*first) {
+        Some(Node::Group(g)) => descend(&mut g.inner, rest),
+        _ => unreachable!("verified to be a Group above"),
     }
 }
 

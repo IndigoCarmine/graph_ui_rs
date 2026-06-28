@@ -9,3 +9,7 @@ edition = "2024"
 # so this crate (Track A) builds light and tests headlessly.
 egui-snarl = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+# Embeds CPython for the Custom/Python node. auto-initialize spins up the
+# interpreter on first use (so tests/examples need no manual init). PYO3_PYTHON
+# is pinned in .cargo/config.toml.
+pyo3 = { version = "0.29", features = ["auto-initialize"] }

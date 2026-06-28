@@ -35,24 +35,54 @@ pub enum Node {
 impl Node {
     /// Title shown in the node header.
     pub fn title(&self) -> &'static str {
-        todo!("Track A: implement in worktree")
+        match self {
+            Node::Constant(_) => "Constant",
+            Node::Add => "Add",
+            Node::Multiply => "Multiply",
+            Node::Sin => "Sin",
+            Node::MakeVec3 => "Vec3",
+            Node::Array { .. } => "Array",
+            Node::Output => "Output",
+        }
     }
 
     /// Number of input pins.
     pub fn inputs(&self) -> usize {
-        todo!("Track A: implement in worktree")
+        match self {
+            Node::Constant(_) => 0,
+            Node::Add => 2,
+            Node::Multiply => 2,
+            Node::Sin => 1,
+            Node::MakeVec3 => 3,
+            Node::Array { .. } => 1,
+            Node::Output => 1,
+        }
     }
 
     /// Number of output pins.
     pub fn outputs(&self) -> usize {
-        todo!("Track A: implement in worktree")
+        match self {
+            Node::Output => 0,
+            _ => 1,
+        }
     }
 
     /// Default value to use for input pin `idx` when it has no wire connected.
     ///
     /// The GUI edits these defaults in place (e.g. `DragValue`s on unconnected
     /// pins); the evaluator falls back to them.
-    pub fn default_input(&self, idx: usize) -> Value {
-        todo!("Track A: implement in worktree")
+    pub fn default_input(&self, _idx: usize) -> Value {
+        match self {
+            // Additive identity so an unconnected addend doesn't shift the sum.
+            Node::Add => Value::Scalar(0.0),
+            // Multiplicative identity so an unconnected factor is a no-op.
+            Node::Multiply => Value::Scalar(1.0),
+            Node::Sin => Value::Scalar(0.0),
+            Node::MakeVec3 => Value::Scalar(0.0),
+            Node::Array { .. } => Value::Scalar(0.0),
+            Node::Output => Value::Scalar(0.0),
+            // `Constant` has no inputs; unreachable in practice.
+            Node::Constant(_) => Value::Scalar(0.0),
+        }
     }
 }

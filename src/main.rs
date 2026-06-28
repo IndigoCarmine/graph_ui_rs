@@ -5,6 +5,7 @@ mod app;
 
 fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 720.0]),
         // Force the wgpu backend ("egui-wgpu系").
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()

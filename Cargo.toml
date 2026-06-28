@@ -1,0 +1,26 @@
+[package]
+name = "graph_ui_rs"
+version = "0.1.0"
+edition = "2024"
+
+# Binary (the GUI app). Owned by Track B.
+[[bin]]
+name = "graph_ui_rs"
+path = "src/main.rs"
+
+[dependencies]
+# egui-wgpu stack: eframe with the wgpu renderer (overrides glow; we also pin
+# Renderer::Wgpu explicitly in NativeOptions).
+# Pinned to 0.34 so eframe, egui and egui-snarl all share ONE egui version
+# (egui-snarl 0.10 targets egui 0.34; mixing 0.35 yields two incompatible egui
+# copies and the Snarl widget can't be drawn into eframe's Ui).
+eframe = { version = "0.34", features = ["wgpu"] }
+egui = "0.34"
+egui-snarl = { version = "0.10", features = ["serde"] }
+# Processing engine (Track A) lives in its own light-weight crate so it builds
+# without pulling wgpu/winit.
+graph_engine = { path = "crates/engine" }
+
+[workspace]
+members = ["crates/engine"]
+resolver = "2"

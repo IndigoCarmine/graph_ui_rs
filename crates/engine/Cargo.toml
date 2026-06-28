@@ -1,0 +1,11 @@
+[package]
+name = "graph_engine"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Engine only needs the graph data structure (Snarl + pin ids) and serde.
+# egui comes in transitively via egui-snarl but we do NOT depend on eframe/wgpu,
+# so this crate (Track A) builds light and tests headlessly.
+egui-snarl = { version = "0.10", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }

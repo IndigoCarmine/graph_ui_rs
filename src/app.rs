@@ -263,6 +263,29 @@ impl App {
         snarl.connect(out(mv, 0), inp(arr, 0));
         snarl.connect(out(arr, 0), inp(out2, 0));
 
+        // Branch 3: Constant -> Group (function; passthrough by default, dive in
+        // via "✎ Edit contents" to build its inner graph) -> Output.
+        let c3 = snarl.insert_node(egui::pos2(40.0, 520.0), Node::Constant(7.0));
+        let grp = snarl.insert_node(
+            egui::pos2(300.0, 520.0),
+            Node::Group(GroupNode::new_default()),
+        );
+        let out3 = snarl.insert_node(egui::pos2(560.0, 520.0), Node::Output);
+        snarl.connect(out(c3, 0), inp(grp, 0));
+        snarl.connect(out(grp, 0), inp(out3, 0));
+
+        // Branch 4: (10, 5) -> Python custom node (result = a + b) -> Output.
+        let pa = snarl.insert_node(egui::pos2(40.0, 660.0), Node::Constant(10.0));
+        let pb = snarl.insert_node(egui::pos2(40.0, 760.0), Node::Constant(5.0));
+        let py = snarl.insert_node(
+            egui::pos2(300.0, 700.0),
+            Node::Custom(CustomNode::new_default()),
+        );
+        let out4 = snarl.insert_node(egui::pos2(560.0, 700.0), Node::Output);
+        snarl.connect(out(pa, 0), inp(py, 0));
+        snarl.connect(out(pb, 0), inp(py, 1));
+        snarl.connect(out(py, 0), inp(out4, 0));
+
         Self {
             snarl,
             viewer: NodeViewer::default(),

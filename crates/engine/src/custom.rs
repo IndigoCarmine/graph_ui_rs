@@ -55,12 +55,11 @@ fn py_to_value(obj: &Bound<'_, PyAny>) -> Result<Value, String> {
             .iter()
             .map(py_to_value)
             .collect::<Result<_, _>>()?;
-        if items.len() == 3 {
-            if let (Some(a), Some(b), Some(c)) =
+        if items.len() == 3
+            && let (Some(a), Some(b), Some(c)) =
                 (items[0].as_scalar(), items[1].as_scalar(), items[2].as_scalar())
-            {
-                return Ok(Value::Vec3([a, b, c]));
-            }
+        {
+            return Ok(Value::Vec3([a, b, c]));
         }
         return Ok(Value::List(items));
     }

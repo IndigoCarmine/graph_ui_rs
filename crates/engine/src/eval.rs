@@ -14,11 +14,75 @@
 //! - `Custom` nodes delegate to [`crate::custom::CustomNode::run`] (Python).
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use egui_snarl::{InPinId, NodeId, OutPinId, Snarl};
 
+use build_md_rs::gromacs::pre_coordinator::pre_coordinate;
+use build_md_rs::gromacs::{make_oligorosette, make_rosette};
+use build_md_rs::{Coordinate, FastStruct, Rotation, Substructure, XyzAtom, XyzMolecule};
+
 use crate::node::Node;
-use crate::value::Value;
+use crate::value::{MolAtom, MolData, Value};
+
+// ---- molecule <-> build_md_rs conversions ---------------------------------
+
+/// Flatten an `XyzMolecule` into the graph's transport `MolData`.
+fn xyz_to_moldata(x: &XyzMolecule) -> MolData {
+    let atoms = x
+        .children
+        .iter()
+        .map(|a| MolAtom {
+            symbol: a.base.symbol.clone(),
+            pos: [a.base.coordinate.x, a.base.coordinate.y, a.base.coordinate.z],
+        })
+        .collect();
+    MolData {
+        atoms,
+        bonds: Vec::new(),
+    }
+}
+
+/// Flatten a whole `Substructure` (every molecule's atoms, in order).
+fn sub_to_moldata(s: &Substructure<XyzMolecule>) -> MolData {
+    let mut atoms = Vec::new();
+    for m in s.iter() {
+        for a in &m.children {
+            atoms.push(MolAtom {
+                symbol: a.base.symbol.clone(),
+                pos: [a.base.coordinate.x, a.base.coordinate.y, a.base.coordinate.z],
+            });
+        }
+    }
+    MolData {
+        atoms,
+        bonds: Vec::new(),
+    }
+}
+
+/// Rebuild an `XyzMolecule` from transport `MolData` so the builders can run.
+fn moldata_to_xyz(m: &MolData) -> XyzMolecule {
+    let children = m
+        .atoms
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            XyzAtom::new(
+                a.symbol.clone(),
+                i as i64,
+                Coordinate::new(a.pos[0], a.pos[1], a.pos[2]),
+            )
+        })
+        .collect();
+    XyzMolecule::new("mol", 0, children)
+}
+
+/// Compose an intrinsic XYZ-Euler rotation (degrees) into a single [`Rotation`].
+fn euler_rotation(deg: [f64; 3]) -> Rotation {
+    Rotation::from_euler_x(deg[0].to_radians())
+        .then(&Rotation::from_euler_y(deg[1].to_radians()))
+        .then(&Rotation::from_euler_z(deg[2].to_radians()))
+}
 
 /// Per-evaluation context. Carries the values injected for `GroupInput(i)`
 /// markers while evaluating inside a group (empty at the top level).
@@ -110,6 +174,64 @@ fn evaluate_pin(
             Node::Group(g) => {
                 eval_group_output(snarl, pin.node, g, pin.output, ctx, visiting, cache)
             }
+            // --- supramolecular assembly nodes ---
+            Node::LoadMonomer { path } => {
+                let p = Path::new(path);
+                let loaded = if path.to_ascii_lowercase().ends_with(".mol2") {
+                    XyzMolecule::from_mol2_file(p).ok()
+                } else {
+                    XyzMolecule::from_xyz_file(p).ok()
+                };
+                match loaded {
+                    Some(x) => Value::Molecule(xyz_to_moldata(&x)),
+                    None => Value::Molecule(MolData::default()),
+                }
+            }
+            Node::PreCoordinate { top, side, other } => {
+                let m = input_molecule(snarl, pin.node, 0, ctx, visiting, cache);
+                let mut x = moldata_to_xyz(&m);
+                let max_idx = (*top).max(*side).max(*other);
+                if x.children.len() > max_idx {
+                    pre_coordinate(&mut x, *top, *side, *other);
+                }
+                Value::Molecule(xyz_to_moldata(&x))
+            }
+            Node::Rosette { n, size, angle, degree } => {
+                let m = input_molecule(snarl, pin.node, 0, ctx, visiting, cache);
+                if m.is_empty() {
+                    Value::Molecule(MolData::default())
+                } else {
+                    let x = moldata_to_xyz(&m);
+                    let sub = make_rosette(&x, *n, *size, *angle, *degree);
+                    Value::Molecule(sub_to_moldata(&sub))
+                }
+            }
+            Node::OligoRosette { n, length, angle, slip, degree } => {
+                let m = input_molecule(snarl, pin.node, 0, ctx, visiting, cache);
+                if m.is_empty() {
+                    Value::Molecule(MolData::default())
+                } else {
+                    // Treat the whole incoming geometry as one rosette layer.
+                    let ros = Substructure::new(vec![moldata_to_xyz(&m)]);
+                    let sub = make_oligorosette(&ros, *n, *length, *angle, *slip, *degree);
+                    Value::Molecule(sub_to_moldata(&sub))
+                }
+            }
+            Node::MolArray { n, offset, euler_deg } => {
+                let m = input_molecule(snarl, pin.node, 0, ctx, visiting, cache);
+                if m.is_empty() || *n == 0 {
+                    Value::Molecule(MolData::default())
+                } else {
+                    let x = moldata_to_xyz(&m);
+                    let mut fs = FastStruct::<XyzMolecule>::from_molecule(&x);
+                    fs.replicate(*n);
+                    fs.linear_translate(&Coordinate::new(offset[0], offset[1], offset[2]));
+                    fs.linear_rotate(&euler_rotation(*euler_deg));
+                    Value::Molecule(xyz_to_moldata(&fs.generate_as_molecule()))
+                }
+            }
+            Node::MoleculeOutput => input_value(snarl, pin.node, 0, ctx, visiting, cache),
+
             // Run the embedded Python and cache every output pin at once.
             Node::Custom(c) => {
                 let inputs: Vec<Value> = (0..c.num_inputs())
@@ -205,6 +327,22 @@ fn input_scalar(
     input_value(snarl, node, idx, ctx, visiting, cache)
         .as_scalar()
         .unwrap_or(fallback)
+}
+
+/// Like [`input_value`] but coerced to a molecular geometry; non-`Molecule`
+/// inputs (or an unwired pin) resolve to an empty `MolData`.
+fn input_molecule(
+    snarl: &Snarl<Node>,
+    node: NodeId,
+    idx: usize,
+    ctx: EvalCtx<'_>,
+    visiting: &mut HashSet<OutPinId>,
+    cache: &mut HashMap<OutPinId, Value>,
+) -> MolData {
+    match input_value(snarl, node, idx, ctx, visiting, cache) {
+        Value::Molecule(m) => m,
+        _ => MolData::default(),
+    }
 }
 
 /// Convenience wrapper used by the GUI preview: evaluate whatever feeds input
@@ -382,5 +520,40 @@ mod tests {
 
         let out = evaluate(&snarl, OutPinId { node: grp, output: 0 });
         assert_eq!(out, Value::Scalar(15.0));
+    }
+
+    #[test]
+    fn rosette_pipeline_scales_with_n() {
+        use std::io::Write;
+
+        // A tiny two-atom monomer on disk for LoadMonomer to read.
+        let path = std::env::temp_dir().join("sp_builder_test_monomer.xyz");
+        let mut f = std::fs::File::create(&path).unwrap();
+        writeln!(f, "2\nmonomer\nC 0.0 0.0 0.0\nO 1.2 0.0 0.0").unwrap();
+        drop(f);
+
+        let atoms_for = |n: usize| -> usize {
+            let mut snarl = Snarl::<Node>::new();
+            let load = snarl.insert_node(
+                Default::default(),
+                Node::LoadMonomer {
+                    path: path.to_string_lossy().into_owned(),
+                },
+            );
+            let ros = snarl.insert_node(
+                Default::default(),
+                Node::Rosette { n, size: 2.0, angle: 30.0, degree: true },
+            );
+            let out = snarl.insert_node(Default::default(), Node::MoleculeOutput);
+            snarl.connect(OutPinId { node: load, output: 0 }, InPinId { node: ros, input: 0 });
+            snarl.connect(OutPinId { node: ros, output: 0 }, InPinId { node: out, input: 0 });
+            match evaluate_input(&snarl, out, 0) {
+                Value::Molecule(m) => m.atoms.len(),
+                other => panic!("expected Molecule, got {other:?}"),
+            }
+        };
+
+        assert_eq!(atoms_for(3), 6); // 3 copies × 2 atoms
+        assert_eq!(atoms_for(6), 12); // scales with n
     }
 }

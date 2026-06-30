@@ -18,6 +18,7 @@ fn pin_color(value: &Value) -> Color32 {
         Value::Scalar(_) => Color32::from_rgb(0x6c, 0xc6, 0x4b), // green
         Value::Vec3(_) => Color32::from_rgb(0x4b, 0x8b, 0xc6),   // blue
         Value::List(_) => Color32::from_rgb(0xd9, 0x8a, 0x3a),   // orange
+        Value::Molecule(_) => Color32::from_rgb(0x00, 0xcd, 0x9c), // teal (geometry)
     }
 }
 

@@ -23,4 +23,4 @@ pub use custom::CustomNode;
 pub use eval::{evaluate, evaluate_input};
 pub use group::GroupNode;
 pub use node::Node;
-pub use value::Value;
+pub use value::{MolAtom, MolData, Value};

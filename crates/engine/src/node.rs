@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::custom::CustomNode;
 use crate::group::GroupNode;
-use crate::value::Value;
+use crate::value::{MolData, Value};
 
 /// A node in the graph.
 ///
@@ -46,6 +46,24 @@ pub enum Node {
     /// Marker used ONLY inside a group's inner graph: its input becomes the
     /// group's j-th external output. (in 1, out 0).
     GroupOutput(usize),
+
+    // --- supramolecular assembly nodes (backed by build_md_rs) ---
+    /// Load a monomer from an XYZ or MOL2 file. (in 0, out 1 = Molecule)
+    LoadMonomer { path: String },
+    /// Pre-orient the input molecule using three reference atom indices
+    /// (`build_md_rs::pre_coordinate`). (in 1, out 1)
+    PreCoordinate { top: usize, side: usize, other: usize },
+    /// Arrange `n` copies of the input on a circle of diameter `size`, each
+    /// tilted by `angle` (`make_rosette`). (in 1, out 1)
+    Rosette { n: usize, size: f64, angle: f64, degree: bool },
+    /// Stack `n` layers of the input along z (spacing `length`, twist `angle`,
+    /// helical `slip`) — `make_oligorosette`. (in 1, out 1)
+    OligoRosette { n: usize, length: f64, angle: f64, slip: f64, degree: bool },
+    /// Blender "Array modifier" for molecules: replicate `n` times accumulating
+    /// a linear `offset` + `euler_deg` rotation per copy (`FastStruct`). (in 1, out 1)
+    MolArray { n: usize, offset: [f64; 3], euler_deg: [f64; 3] },
+    /// Sink: the molecule to display in the 3D viewport. (in 1, out 0)
+    MoleculeOutput,
 }
 
 impl Node {
@@ -63,6 +81,12 @@ impl Node {
             Node::Custom(c) => c.title(),
             Node::GroupInput(i) => format!("Group Input {i}"),
             Node::GroupOutput(j) => format!("Group Output {j}"),
+            Node::LoadMonomer { .. } => "Load Monomer".to_owned(),
+            Node::PreCoordinate { .. } => "Pre-Coordinate".to_owned(),
+            Node::Rosette { .. } => "Rosette".to_owned(),
+            Node::OligoRosette { .. } => "Oligo Rosette".to_owned(),
+            Node::MolArray { .. } => "Mol Array".to_owned(),
+            Node::MoleculeOutput => "Molecule Output".to_owned(),
         }
     }
 
@@ -80,6 +104,12 @@ impl Node {
             Node::Custom(c) => c.num_inputs(),
             Node::GroupInput(_) => 0,
             Node::GroupOutput(_) => 1,
+            Node::LoadMonomer { .. } => 0,
+            Node::PreCoordinate { .. }
+            | Node::Rosette { .. }
+            | Node::OligoRosette { .. }
+            | Node::MolArray { .. }
+            | Node::MoleculeOutput => 1,
         }
     }
 
@@ -91,6 +121,7 @@ impl Node {
             Node::Custom(c) => c.num_outputs(),
             Node::GroupInput(_) => 1,
             Node::GroupOutput(_) => 0,
+            Node::MoleculeOutput => 0,
             _ => 1,
         }
     }
@@ -108,8 +139,14 @@ impl Node {
             Node::Output => Value::Scalar(0.0),
             Node::Group(_) | Node::Custom(_) => Value::Scalar(0.0),
             Node::GroupOutput(_) => Value::Scalar(0.0),
-            // `Constant` / `GroupInput` have no inputs; unreachable in practice.
-            Node::Constant(_) | Node::GroupInput(_) => Value::Scalar(0.0),
+            // Molecule-consuming nodes default an unwired input to an empty geometry.
+            Node::PreCoordinate { .. }
+            | Node::Rosette { .. }
+            | Node::OligoRosette { .. }
+            | Node::MolArray { .. }
+            | Node::MoleculeOutput => Value::Molecule(MolData::default()),
+            // `Constant` / `GroupInput` / `LoadMonomer` have no inputs; unreachable.
+            Node::Constant(_) | Node::GroupInput(_) | Node::LoadMonomer { .. } => Value::Scalar(0.0),
         }
     }
 }

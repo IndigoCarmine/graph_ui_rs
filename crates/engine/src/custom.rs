@@ -36,6 +36,28 @@ fn value_to_py<'py>(py: Python<'py>, v: &Value) -> Result<Bound<'py, PyAny>, Str
             }
             Ok(list.into_any())
         }
+        // A molecule is exposed to Python as {"atoms": [[sym, [x,y,z]], ...],
+        // "bonds": [[i, j], ...]} so snippets can read/measure it.
+        Value::Molecule(m) => {
+            let atoms = PyList::empty(py);
+            for a in &m.atoms {
+                let pos = PyList::new(py, a.pos).map_err(|e| e.to_string())?;
+                let entry = PyList::empty(py);
+                entry.append(a.symbol.as_str()).map_err(|e| e.to_string())?;
+                entry.append(pos).map_err(|e| e.to_string())?;
+                atoms.append(entry).map_err(|e| e.to_string())?;
+            }
+            let bonds = PyList::empty(py);
+            for (i, j) in &m.bonds {
+                bonds
+                    .append(PyList::new(py, [*i, *j]).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            }
+            let dict = PyDict::new(py);
+            dict.set_item("atoms", atoms).map_err(|e| e.to_string())?;
+            dict.set_item("bonds", bonds).map_err(|e| e.to_string())?;
+            Ok(dict.into_any())
+        }
     }
 }
 

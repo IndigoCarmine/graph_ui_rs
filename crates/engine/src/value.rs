@@ -21,7 +21,41 @@ pub enum Value {
     Vec3([f64; 3]),
     /// An ordered collection (e.g. the output of an `Array` node). May nest.
     List(Vec<Value>),
-    // Future: Molecule(..), Geometry(..) — "anything can flow".
+    /// A molecular geometry — atoms (symbol + position) plus optional bonds.
+    /// This is the value that flows through the supramolecular-assembly nodes
+    /// (`Rosette`, `OligoRosette`, `MolArray`, …): "anything can flow", and a
+    /// molecule is just another payload the pipeline arrays and transforms.
+    Molecule(MolData),
+}
+
+/// One atom of a [`MolData`]: a chemical symbol and a position (Å, the XYZ unit).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MolAtom {
+    pub symbol: String,
+    pub pos: [f64; 3],
+}
+
+/// A self-contained molecular geometry that flows along graph edges.
+///
+/// Deliberately decoupled from `build_md_rs`'s concrete molecule types so that
+/// [`Value`] stays `Clone + PartialEq + Serialize`. The evaluator converts to
+/// `build_md_rs::XyzMolecule` to run the assembly builders, then flattens the
+/// result back into a `MolData`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MolData {
+    pub atoms: Vec<MolAtom>,
+    /// Atom-index pairs. Usually empty (the assembly builders don't track
+    /// bonds); the viewer infers display bonds by distance.
+    pub bonds: Vec<(usize, usize)>,
+}
+
+impl MolData {
+    pub fn len(&self) -> usize {
+        self.atoms.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.atoms.is_empty()
+    }
 }
 
 /// Format a number compactly: drop a trailing ".0" and superfluous zeros so
@@ -67,6 +101,14 @@ impl Value {
         }
     }
 
+    /// Borrow the molecular geometry, if this value is a `Molecule`.
+    pub fn as_molecule(&self) -> Option<&MolData> {
+        match self {
+            Value::Molecule(m) => Some(m),
+            _ => None,
+        }
+    }
+
     /// Human-readable, compact representation for the preview panel.
     pub fn pretty(&self) -> String {
         match self {
@@ -86,6 +128,9 @@ impl Value {
                     }
                 }
                 out
+            }
+            Value::Molecule(m) => {
+                format!("Molecule ({} atoms, {} bonds)", m.atoms.len(), m.bonds.len())
             }
         }
     }

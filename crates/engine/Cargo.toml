@@ -13,3 +13,7 @@ serde = { version = "1", features = ["derive"] }
 # interpreter on first use (so tests/examples need no manual init). PYO3_PYTHON
 # is pinned in .cargo/config.toml.
 pyo3 = { version = "0.29", features = ["auto-initialize"] }
+# Supramolecular structure builders (rosette/oligorosette, FastStruct, XYZ I/O)
+# that back the molecule-assembly nodes. Git dep so the engine resolves
+# standalone; sp_builder references the same source, so cargo unifies them.
+build_md_rs = { git = "https://github.com/IndigoCarmine/build_md_rs" }
